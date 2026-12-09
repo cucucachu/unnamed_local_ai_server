@@ -2,7 +2,7 @@
 
 A private, local, always-on AI agent for your home network — a chat assistant with real file access and sandboxed code execution, plus a media-aware file browser, all served from one address to every device on your WiFi.
 
-> **Status: planning / pre-implementation.** The architecture and full delivery backlog are written as [GitHub issues](../../issues); no services are built yet. See [Project status & roadmap](#project-status--roadmap).
+> **Status: running day to day on its home machine.** Stages 1–3 and milestones M16–M22 are built: chat with a local model, files and media, sandboxed code, web research, accounts and shared spaces, agent-built apps, remote access, routines, integrations and memory. Still open: native notifications (M20), OAuth for integrations, and the G12, G17 and G18 gate sign-offs. See [Project status & roadmap](#project-status--roadmap).
 
 ## Table of contents
 
@@ -29,7 +29,17 @@ This repo builds a personal AI agent that lives on your own hardware and your ow
 
 In short: a private, always-on "computer-use" assistant for your home network, with hands (file access) and a sandboxed toolbox (code execution), instead of just a chat window.
 
-**Who it's for**: you, on your home network. A household LAN tool. Remote
+On top of that core, it has grown into a small household platform:
+
+- **Accounts and spaces**: each person has a personal space, and shared spaces (e.g. "Family") hold files and apps for everyone in them.
+- **Apps the agent builds**: ask for an app and the agent writes one, usually starting from one of ~20 templates (grocery list, recipes, budget, calendar, chores, games and more, in [`examples/apps/`](examples/apps/)). Apps run sandboxed on the phone and the web, with their own database.
+- **Web research**: search (self-hosted SearXNG) and page reading through a read-only egress proxy.
+- **Routines**: scheduled, unattended agent runs, with approvals when they need you.
+- **Integrations**: MCP servers the agent can use per space, through the integrations gateway.
+- **Memory**: a nightly routine keeps a per-person memory as markdown files in `/personal/Memory`, and the agent can search files, apps and past chats.
+- **Remote access**: WireGuard and an Android host app with device pairing.
+
+**Who it's for**: you and your household, on your home network. A household LAN tool. Remote
 access is WireGuard (Settings → Remote access; `docs/NETWORKING.md`), not
 exposing HTTP to the internet.
 
@@ -62,18 +72,26 @@ exposing HTTP to the internet.
 
 ## Architecture
 
-Native Linux host + Docker Compose, five services behind one reverse
-proxy: **caddy** (LAN entry point + static Expo web build), **agent-server**
-(FastAPI + `deepagents`, direct persistent filesystem access via a
-bind-mounted files directory), **model-runner** (`llama.cpp` Vulkan build serving
-Gemma 4 on the iGPU), **code-exec-manager** (the sole `docker.sock` holder,
-spinning up locked-down, session-scoped containers for the agent's
-`execute_code` tool), and **postgres** (thread/checkpoint state). Code
-execution is deliberately isolated from agent-server's own app code,
-secrets, and every other service — see the isolation boundary described
-below. HTTP/HTTPS stay LAN-only by topology + host firewall (local HTTPS
-via Caddy's internal CA does not replace the LAN trust model). Remote
-access is WireGuard (`docs/NETWORKING.md`), not public HTTP.
+Native Linux host + Docker Compose, with every service behind one reverse
+proxy:
+
+- **caddy**: LAN entry point, serves the static Expo web build.
+- **agent-server**: FastAPI + `deepagents`; chats, the agent's tools, routines.
+- **platform**: accounts, spaces, files API, the app registry and builds, integrations registry.
+- **model-runner**: `llama.cpp` (Vulkan) serving Ornith-1.5-35B-A3B Q8_0 on the iGPU; Gemma 4 is the fallback.
+- **embeddings**: EmbeddingGemma 300M on the CPU (`llama-server --embedding`) for the platform's file and app search.
+- **code-exec-manager**: the sole `docker.sock` holder; spins up locked-down, session-scoped containers for `execute_code` and app builds.
+- **postgres** (with pgvector) and **db-init**: chat state and the platform database.
+- **searxng**, **web-fetch**, **egress-proxy**: web search and reading; the proxy only lets GET/HEAD out.
+- **integrations-gateway**: runs MCP integrations for the agent.
+- **wireguard**: remote access.
+- `model-candidate` / `agent-candidate` (compose profile `candidate`): a second model and agent for side-by-side evals.
+
+Code execution is deliberately isolated from agent-server's own app code,
+secrets, and every other service. HTTP/HTTPS stay LAN-only by topology +
+host firewall (local HTTPS via Caddy's internal CA does not replace the
+LAN trust model). Remote access is WireGuard (`docs/NETWORKING.md`), not
+public HTTP.
 
 **Full as-built detail — the service catalog (ports/mounts/env), system
 diagrams, model operations, security model, and day-to-day operations —
@@ -85,60 +103,34 @@ the system diagrams.
 
 ## Repository layout
 
-Target tree (built incrementally by the milestones in [Project status & roadmap](#project-status--roadmap)):
-
 ```
-unnamed_local_ai/
-  docker-compose.yml
-  .env.example
+unnamed_local_ai_server/
+  docker-compose.yml            # every service, networks and volumes
+  .env.example                  # all settings, with comments
+  AGENTS.md                     # notes for AI coding agents working in this repo
   infra/
-    caddy/Caddyfile
-    host/ (setup-avahi.sh, setup-ufw.sh, setup-gpu-drivers.md)
+    caddy/                      # Caddyfile + image (serves the web build)
+    host/                       # one-time host setup: files, avahi, ufw, GPU drivers, WireGuard, public HTTPS, backups
+    postgres/db-init.sh         # databases, roles and grants
   services/
-    model-runner/
-      Dockerfile              # server-vulkan base + libglvnd fix
-      models/                 # gitignored, GGUF files or download script
-    code-exec-manager/
-      Dockerfile
-      app/main.py              # FastAPI: /sessions, /sessions/{id}/execute, reaper task
-      exec-image/Dockerfile     # pre-baked toolbox image used for exec containers themselves
-    agent-server/
-      Dockerfile               # app code baked in at /app; files directory mounted separately at /data/files
-      pyproject.toml
-      app/
-        main.py
-        core/config.py
-        agent/
-          build.py             # create_deep_agent(model=..., backend=FilesystemBackend(...), tools=[execute_code])
-          execute_code_tool.py   # plain tool fn -> code-exec-manager HTTP client
-          model_client.py       # ChatOpenAI pointed at model-runner
-        api/
-          chat.py               # threads, messages (REST for history)
-          chat_ws.py             # WebSocket endpoint: token + tool-status streaming
-          files.py               # upload/download/rename/move/copy/list/mkdir
-          media.py                # Range-request byte-streaming for video/audio
-          health.py
-        db/
-          checkpointer.py       # langgraph-checkpoint-postgres wiring
-    frontend/
-      app.json / eas.json
-      Dockerfile                # builds `expo export --platform web`, served by Caddy
-      app/                       # Expo Router screens
-        (tabs)/chat.tsx
-        (tabs)/files.tsx
-      components/
-        ChatStream.tsx           # WebSocket chat client, works web+native
-        MediaPlayer.tsx           # expo-video/expo-audio wrapper, falls back to HTML5 on web
-      lib/
-        api.ts                   # fetch/WS client pointed at same-origin /api, /ws
-  docs/
-    ARCHITECTURE.md
-    NETWORKING.md
-    HOST-CHECKS.md
-  examples/
-    apps/grocery-list/         # reference app + first template (install: examples/apps/README.md)
+    agent-server/               # FastAPI + deepagents: chats, agent tools, routines
+    platform/                   # accounts, spaces, files API, apps, integrations registry; system apps
+    model-runner/               # llama.cpp Vulkan image + fetch-model.sh (weights are gitignored)
+    embeddings/                 # llama.cpp embeddings image + fetch-model.sh
+    code-exec-manager/          # sandbox containers for execute_code; exec-image/ is the toolbox
+    app-builder/                # image that compiles and checks agent-built apps
+    frontend/                   # Expo app: web UI (served by Caddy) and the Android host app
+    searxng/ web-fetch/ egress-proxy/   # web search, page reading, read-only egress
+    integrations-gateway/       # MCP integrations
+    wireguard/                  # remote access
+  packages/homeai-sdk/          # @homeai/sdk, the SDK and UI kit apps are written against
+  examples/apps/                # the app templates (install: examples/apps/README.md)
+  docs/                         # ARCHITECTURE.md (as-built source of truth), PLATFORM, MEMORY, INTEGRATIONS, ...
   scripts/
-    e2e/
+    e2e/                        # gate and smoke scripts (need the live stack)
+    eval/                       # model evals: app authoring, memory, routines, integrations, ...
+    verify_*.sh                 # network, egress, isolation and tenancy checks
+  spikes/                       # past experiments (tool calling, app runtime, row-level security)
 ```
 
 ## Project status & roadmap
@@ -181,15 +173,29 @@ and cross-service contracts in [`docs/PLATFORM.md`](docs/PLATFORM.md)):
 
 Stage 3 deliberately lifts several v1 out-of-scope items (auth, multi-user, EAS/dev builds, and — opt-in only — internet exposure); `docs/PLATFORM.md` §2 is the record of what changed and why.
 
+**After Stage 3** (one milestone at a time, each with its own design doc or issue):
+
+| Milestone | Value delivered | Status |
+|---|---|---|
+| M16 — Model: Ornith 1.5 35B-A3B | Candidate-model evals; Ornith-1.5-35B-A3B Q8_0 replaces Gemma 4 as the live model | Done |
+| M17 — Routines | Scheduled, unattended agent runs with approvals; routines app; runs appear as chats | Built; gate G17 (#258) open |
+| M18 — MCP integrations | Permissions core, integrations gateway, agent integration tools, Settings → Integrations ([`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)) | Built except OAuth (#351); gate G18 (#353) open |
+| M19 — App shell redesign | Chat and Apps tabs, history drawer, phone-style home screen with swipeable spaces | Done |
+| M20 — Native notifications | Android push with content-free payloads ([`docs/NOTIFICATIONS.md`](docs/NOTIFICATIONS.md)) | Designed, not started |
+| M21 — Memory | Per-person memory files written nightly, file/app/chat search, embeddings + pgvector ([`docs/MEMORY.md`](docs/MEMORY.md)) | Done |
+| M22 — App framework and templates | Router, UI kit, charts, data map, ~20 installable templates ([`docs/APP_TEMPLATES.md`](docs/APP_TEMPLATES.md)) | Done |
+
+All Stage 1–3 milestones are done except the G12 sign-off (#149). Open follow-ups beyond the milestones live on the [Issues](../../issues) page, including two agent findings from the G22 evals (#455, #457).
+
 Track live progress on the [Milestones](../../milestones) and [Issues](../../issues) pages.
 
 ## Working with the GitHub issues
 
-This repo's issue tracker **is** the project plan — there are no separate local planning files. Every backlog ticket across Stage 1's seven milestones is closed; Stage 2 (M7–M9) is in progress. The [Issues](../../issues) page is the delivery history.
+This repo's issue tracker **is** the project plan — there are no separate local planning files. The [Issues](../../issues) page is the delivery history; see [Project status & roadmap](#project-status--roadmap) for where each milestone stands.
 
-The binding technical contracts every ticket built against — environment variables, service topology, HTTP/WebSocket API shapes, the path-traversal guard — live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#3-contracts). The full dependency graph, ordered backlog table, parallel work lanes, and risk register that governed build order are preserved on the closed [Reference: Backlog — Ordering, Dependencies & Gates](../../issues/35) issue (Stage 1) and the [Reference: Stage 2 backlog](../../issues/72) issue (M7–M9).
+The binding technical contracts every ticket built against — environment variables, service topology, HTTP/WebSocket API shapes, the path-traversal guard — live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#3-contracts). The full dependency graph, ordered backlog table, parallel work lanes, and risk register that governed build order are preserved on the [Reference: Backlog — Ordering, Dependencies & Gates](../../issues/35) issue (Stage 1), the [Reference: Stage 2 backlog](../../issues/72) issue (M7–M9) and the [Reference: Stage 3 backlog](../../issues/168) issue (M10–M15).
 
-- **Milestones** map 1:1 to the phases in the tables above (`M0 - Foundations` … `M9 - Chat experience`). A milestone was done once its gate issue passed.
+- **Milestones** map 1:1 to the phases in the tables above (`M0 - Foundations` … `M22 - App framework and templates`). A milestone was done once its gate issue passed.
 - **Labels**:
   - `ticket` — a unit of implementation work.
   - `size:S` / `size:M` / `size:L` — rough effort sizing.
@@ -203,7 +209,7 @@ The binding technical contracts every ticket built against — environment varia
 
 ## Getting started
 
-Repo scaffold and host scripts (milestone M0) are landing incrementally — see the [issues](../../issues) for what's done. The intended quickstart:
+Quickstart on a fresh Linux host (GPU and host details in `infra/host/setup-gpu-drivers.md` and [`docs/NETWORKING.md`](docs/NETWORKING.md)):
 
 ```bash
 git clone git@github.com:cucucachu/unnamed_local_ai_server.git
@@ -211,6 +217,7 @@ cd unnamed_local_ai_server
 cp .env.example .env   # fill in POSTGRES_PASSWORD, PLATFORM_* secrets, RENDER_GID/VIDEO_GID, LAN_SUBNET
 
 ./services/model-runner/fetch-model.sh   # downloads the default model, Ornith-1.5-35B-A3B Q8_0 (~37.8 GB), into services/model-runner/models/
+./services/embeddings/fetch-model.sh     # the search embeddings model, EmbeddingGemma 300M Q8_0 (~330 MB)
 
 # One-time host prep (idempotent, safe to re-run) — see infra/host/setup-gpu-drivers.md first
 sudo infra/host/setup-files.sh
@@ -221,6 +228,7 @@ sudo infra/host/setup-ufw.sh
 # can't build an image it never runs itself; code-exec-manager, M4-02, spins
 # up short-lived containers from this image on demand).
 ./services/code-exec-manager/build-exec-image.sh
+./services/app-builder/build-builder-image.sh   # same idea, for building agent-written apps
 
 docker compose up -d
 ```
